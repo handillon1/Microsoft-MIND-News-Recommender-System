@@ -17,6 +17,3 @@ CREATE TABLE fact_impressions(
 );
 CREATE INDEX idx_fact_user ON fact_impressions(user_id);
 CREATE INDEX idx_fact_news ON fact_impressions(news_id);
-
-TRUNCATE fact_impressions, dim_news;
-
