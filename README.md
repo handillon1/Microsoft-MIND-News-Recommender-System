@@ -1,26 +1,33 @@
-# Constraint-Aware News Recommendation System
+# Constraint-Aware News Recommendation (Microsoft MIND)
 
-A personalized news recommender built on the Microsoft MIND dataset that
-maximizes engagement (CTR) while balancing diversity, freshness, and
-recommendation-fatigue constraints.
+A news recommender built on the Microsoft MIND dataset that ranks articles for engagement, then measures how much feed diversity can be added before engagement pays too high a price.
 
 ## TL;DR
 
-- **Engagement is concentrated:** the top 1% of articles get **51.6% of all clicks**, so a recommender tuned only for clicks would keep narrowing what readers see.
-- **Content beats popularity:** matching articles to each reader's click history ranks **16% better** than recommending the most popular articles (nDCG@10 0.359 vs 0.310).
-- **NLP layer:** embedded **51,282 articles** with Sentence-Transformers to measure feed diversity and flag near-duplicate stories (5.9% of articles).
-- **Experiment and decision:** a simulated A/B test (~8k users) showed the diversity re-ranker raised diversity and freshness with no detectable engagement loss, but **guardrail metrics showed topic balance got worse**, so the recommendation is **not to ship it as specified** (details in [Experimentation](#experimentation)).
+- **Engagement is concentrated:** the top 1% of articles get **51.6% of all clicks**, so a recommender tuned only for clicks keeps narrowing what readers see.
+- **Content beats popularity:** matching articles to each reader's click history ranks **23% better** than recommending the most popular articles (nDCG@10 0.383 vs 0.310), and the result holds when ties are broken at random.
+- **NLP layer:** embedded all **65,238 articles** with Sentence-Transformers to measure feed diversity and flag near-duplicate stories (6.8% of articles).
+- **Experiment and decision:** a simulated A/B test showed the diversity re-ranker (λ=0.5) made feeds more diverse and reduced topic fatigue, but **cost about 2.5% engagement, more than the 1% budget**, so the recommendation is **not to ship it at λ=0.5**. A λ sweep found that **λ=0.2 buys the most diversity per unit of engagement (−0.6%)**; it's the setting to confirm next.
+
+![Engagement cost vs diversity gained at each re-ranker setting, with the 1% budget line](figures/tradeoff_paired.png)
 
 **Tech stack:** Python, pandas, scikit-learn, Sentence-Transformers, PostgreSQL, Streamlit.
 
-## Project structure
-- `data/` — raw + processed MIND data (gitignored)
-- `notebooks/` — analysis, run in order `01` → `09`
-- `src/` — recommenders, metrics, evaluation, and re-ranking modules
+## Project Structure
+
+- `notebooks/` — analysis, run in order:
+  - `01_understand_data` — load the MIND logs and articles into PostgreSQL
+  - `02_topic_analysis`, `03_article_analysis`, `04_trend_analysis` — exploratory analysis
+  - `05_baselines` — random, popularity, content-based and collaborative-filtering recommenders
+  - `06_embeddings`, `07_semantic` — article embeddings, topic clusters, near-duplicates, diversity metric
+  - `08_reranker` — first prototype of the diversity re-ranker
+  - `09_experimentation` — simulated A/B test, guardrails and λ sweep
+- `src/` — recommenders, metrics, evaluation and re-ranking modules
 - `sql/` — database schema
 - `dashboards/` — Streamlit analytics app
 - `figures/` — charts used in this README
 - [`metrics.md`](metrics.md) — definitions of every engagement and guardrail metric
+- `data/`, `models/` — MIND data and embeddings (gitignored; created by the notebooks)
 
 ## Problem Statement
 
@@ -28,7 +35,7 @@ We want news readers to discover relevant, varied stories without being shown th
 
 A recommender that optimizes only for click-through rate tends to fill feeds with the most popular articles, which encourages repetition and narrows topics — a long-term retention risk. This project quantifies the trade-off between immediate engagement and feed diversity: it estimates the exchange rate between the two and recommends where more diversity stops being worth the cost.
 
-- **Success:** steady click-through rate, less topic repetition, and higher intra-list diversity, verified with an experiment and guardrail metrics.
+- **Success:** steady engagement, less topic repetition, and higher intra-list diversity, verified with an experiment and guardrail metrics.
 - **Failure:** recommendations concentrate on a few popular articles, readers see only a narrow set of topics, or repeated similar content drives fatigue and churn.
 
 ## Exploratory Data Analysis — Key Findings
@@ -71,7 +78,8 @@ Full trend analysis in [`notebooks/04_trend_analysis.ipynb`](notebooks/04_trend_
 - **Cold-start:** 1.8% of users have zero history; 26% have ≤5 prior clicks —
   motivating content-based methods alongside collaborative filtering.
 - **Repeat exposure is weak at both grains.** Average top-category share is
-  ~0.30 vs. the 0.27 global news share; average top-subcategory share is 0.108
+  0.29 for users with ≥20 impressions (0.32 across all users) vs. the 0.27
+  global news share; average top-subcategory share is 0.108
   (≥20-impression users) vs. a null-model expectation of 0.096. Per-user topic
   concentration barely exceeds what random draws from the global mix produce —
   so the logged data shows little personalized topic lock-in.
@@ -101,156 +109,110 @@ categories, temporal trends):
 
 ![MIND analytics dashboard](figures/dashboard.png)
 
-## Baseline Recommenders — Benchmark
 
-Baselines evaluated on the MIND-small dev set by ranking each impression's
-candidate list (nDCG@10 and MRR averaged over impressions; a random scorer is
-included as a floor). Evaluation harness in [`src/eval.py`](src/eval.py),
-scoring functions in [`src/recommenders.py`](src/recommenders.py).
+## Baseline Recommenders
+
+Each recommender ranks every impression's candidate list in the MIND-small dev set (73,152 impressions); nDCG@10 and MRR are averaged over impressions. A random scorer is the floor. Evaluation code in [`src/eval.py`](src/eval.py), scorers in [`src/recommenders.py`](src/recommenders.py).
 
 | Model | nDCG@10 | MRR |
 |-------|:-------:|:---:|
-| Random (floor) | 0.287 | 0.247 |
+| Random (floor) | 0.287 | 0.246 |
 | Popularity | 0.310 | 0.267 |
-| **Content-based** | **0.359** | **0.321** |
+| **Content-based** | **0.383** | **0.341** |
 | Collaborative filtering (item–item) | 0.303 | 0.262 |
 
-**Takeaways**
-- **Content based ranking wins** Matching candidates to the
-  categories/subcategories in a user's click history beats popularity by
-  +0.050 nDCG (paired t-test, p ≈ 0) — roughly double popularity's edge over
-  random. Topic preference alone is a strong personalization signal.
-- **Collaborative filtering underperforms popularity**, consistent with news
-  item cold-start and sparsity: dev candidates are often fresh articles with
-  little or no training co-click signal, so item–item similarity is unreliable.
-- **Implication:** content signal drives news recommendation. This motivates
-  Phase 4 — replacing crude category matching with semantic title/abstract
-  embeddings to capture similarity beyond exact category labels.
+- **Content-based ranking wins.** Matching candidates to the categories and subcategories in a reader's click history beats popularity by +0.074 nDCG (**+23%**; paired t-test, p ≈ 0).
+- **The result is robust to tie-breaking.** Many candidates tie (for example, new articles with zero training clicks), and a stable sort keeps the log's original order for ties. Shuffling every candidate list first gives the same picture: +23.5% vs +23.8%.
+- **Collaborative filtering underperforms popularity.** Dev candidates are often new articles with little or no co-click history, so item–item similarity has little to work with.
+- **Implication:** topic preference is a strong personalization signal, which motivates a semantic layer that goes beyond exact category labels.
 
 ## Semantic Layer
 
-Article embeddings generated with Sentence-Transformers (`all-MiniLM-L6-v2`,
-384-d) over each article's title + abstract (51,282 articles in the MIND-small
-training set). Artifacts in
-`models/`; metric in [`src/metrics.py`](src/metrics.py).
+Every article in the train and dev sets (**65,238**) is embedded with Sentence-Transformers (`all-MiniLM-L6-v2`, 384 dimensions) from its title and abstract. Artifacts are written to `models/`; metrics in [`src/metrics.py`](src/metrics.py).
 
-- **Validation:** nearest-neighbour retrieval is coherent — a St. Louis
-  shooting story returns other St. Louis shootings first, then related crime
-  stories elsewhere, capturing both event type and location from text alone.
-- **Topic structure beyond categories:** KMeans (k=50) recovers themes finer
-  than MIND's 18 categories — e.g. it separates *individual* sports (golf,
-  tennis, MMA) from *team* sports/roster news, and splits the broad `news`
-  category into Ukraine politics, crime, and disasters.
-- **Redundancy:** ~5.9% of articles (3,017 of 51,282) have a near-duplicate at cosine > 0.90,
-  including exact duplicates published under different `news_id`s. Threshold
-  methods over-flag formulaic headline templates (e.g. race recaps differing
-  only by venue), so duplicates are treated as a signal, not ground truth.
-- **Diversity metric:** intra-list diversity = 1 − mean pairwise cosine
-  similarity. Validated by construction:
-  redundant list (one cluster) **0.756** < popularity list **0.861** <
-  varied list (ten clusters) **0.955**. Values compress into a high band, as
-  expected for text embeddings — differences are interpreted relatively.
+- **Validation:** nearest-neighbour search is coherent. A St. Louis police shooting returns other St. Louis shootings first, capturing both event type and place from the text alone.
+- **Topics beyond categories:** KMeans (k=50) finds themes that cut across MIND's labels, such as a weather-and-disasters cluster that mixes weather and news articles, and a travel cluster that pulls in airline news.
+- **Redundancy:** 4,468 articles (**6.8%**) have a near-duplicate at cosine similarity > 0.90, including identical stories published under different `news_id`s. Formulaic headlines (race recaps that differ only by venue) also cross the threshold, so duplicates are treated as a signal, not ground truth.
+- **Diversity metric:** intra-list diversity = 1 − mean pairwise cosine similarity. It behaves as expected on constructed lists: one-cluster list **0.653** < popularity list **0.861** < ten-cluster list **0.943**. Text-embedding values sit in a high band, so differences are read relatively.
 
-## Optimization Objective
+## The Re-ranker
 
-The system does not maximize a single metric. It maximizes engagement **subject
-to constraints** that protect the long-term experience:
+The re-ranker is **maximal marginal relevance (MMR)**. It builds each feed one article at a time, picking the candidate with the best
 
-**Maximize:** predicted engagement (click-through rate)
+> score = (1 − λ) · relevance + λ · (1 − highest similarity to the articles already picked)
 
-**Subject to:**
-- **Diversity** — intra-list diversity stays above a threshold
-- **Freshness** — recommended articles stay recent (first-appearance proxy)
-- **Fatigue** — per-user repeated topic exposure stays below a limit
-- **Category fairness** — no systematic over/under-exposure of topics
+where relevance is the content-based score (min-max scaled per impression) and similarity comes from the article embeddings. **λ = 0** is pure content ranking; higher λ trades relevance for variety. Code in [`src/rerank.py`](src/rerank.py).
 
-**Operationalized** as a re-ranking score applied to each candidate list:
-
-FinalScore = w₁·P(engage) + w₂·freshness + w₃·diversity_gain
-             − w₄·fatigue_penalty − w₅·repetition_penalty
-
-**The decision:** the diversity/engagement balance is exposed as a single
-tunable weight (λ). The project measures the resulting tradeoff curve and
-selects an operating point that maximizes diversity within a bounded,
-pre-specified CTR-loss budget — i.e. it estimates the exchange rate between
-engagement and diversity and recommends where it stops being worth paying.
+Freshness, repetition, per-user topic fatigue and category fairness are **guardrails**: measured for every arm of the experiment, not optimized directly. Definitions in [`metrics.md`](metrics.md).
 
 ## Experimentation
 
-Simulated A/B test (counterfactual offline evaluation on the MIND dev set;
-labels fixed, so this measures ranking quality by arm, not live behavior).
+A simulated A/B test on the MIND-small dev set. It's offline and counterfactual: the click labels are fixed, so it measures how well each arm ranks the articles readers actually clicked, not live behaviour.
 
-- **Design:** users randomized to control (λ=0, pure engagement) vs treatment
-  (λ=0.5, diversity-constrained re-ranker); ~8k users. Randomized by user.
-- **Hypothesis:** treatment raises intra-list diversity while keeping
-  engagement within a ~1% guardrail and without degrading the other constraints.
+- **Design:** 8,000 dev users randomized to control (λ = 0) or treatment (λ = 0.5). Engagement is also tested with a **paired design** (3,000 impressions each ranked by both arms), which removes the between-user noise that dominates the user-level comparison.
+- **Hypothesis:** treatment raises diversity while keeping engagement within a 1% budget and without hurting the guardrails.
 
-### Results (per-user means, Welch t-test)
+### Results (λ = 0.5 vs λ = 0)
 
-| Metric | Control | Treatment | Lift | 95% CI | p |
-|---|:--:|:--:|:--:|:--:|:--:|
-| nDCG@10 | 0.363 | 0.358 | −0.0008 | (−0.0145, +0.0129) | 0.90 |
-| Intra-list diversity | 0.918 | 0.935 | **+0.0180** | (+0.0162, +0.0198) | 1e-84 |
-| Freshness | 0.485 | 0.507 | **+0.0236** | (+0.0192, +0.0280) | 2e-25 |
-| Fatigue index (lower better) | 0.482 | 0.511 | **+0.0289** | (+0.0193, +0.0385) | 4e-09 |
-| Repetition (τ=0.9) | 0.000 | 0.000 | — | — | not estimable |
+| Metric | Control | Treatment | Difference (95% CI) | p |
+|---|:--:|:--:|:--:|:--:|
+| **nDCG@10, paired** | | | **−0.0096 (−0.0133, −0.0058), ≈ −2.5%** | |
+| nDCG@10, per user | 0.389 | 0.376 | −0.0088 (−0.0226, +0.0050) | 0.21 |
+| Intra-list diversity | 0.912 | 0.933 | **+0.0213** (+0.0193, +0.0233) | < 1e-10 |
+| Topic fatigue (lower is better) | 0.524 | 0.511 | **−0.0132** (−0.0232, −0.0032) | 0.009 |
+| Freshness | 0.535 | 0.535 | +0.0006 (−0.0035, +0.0048) | 0.76 |
+| Repetition (τ = 0.9) | ≈0 | 0 | not estimable | — |
 
-Population-level: category fairness (1 − Gini of exposure) fell **0.430 → 0.401**;
-the most over-exposed category (finance) went from **2.78x to 3.58x** its share
-of demand.
+Category fairness (1 − Gini of exposure) moved from **0.393 to 0.401**; the most over-exposed category is news in both arms (**1.60x → 1.62x** its share of clicks).
 
 ### Interpretation
 
-**The guardrails contradict the headline metric.** Treatment produces feeds that
-are more diverse *in embedding space* and simultaneously more concentrated *by
-category*. MMR rewards semantic spread, and categories differ in internal
-dispersion — a category whose articles are far apart in embedding space (finance)
-can be over-drawn without ever lowering intra-list diversity. Optimizing a
-similarity-based diversity metric therefore does not guarantee topic balance.
+- **Engagement fails the budget.** The paired test puts the loss at about 2.5%, and the whole confidence interval lies beyond the 1% budget. The per-user comparison can't see this loss (its interval spans ±3.5%), which is why the paired design is the one to trust.
+- **The guardrails improve.** Readers see their single most-shown topic less often, category exposure gets slightly more even, and no near-duplicates appear in either arm.
+- **Semantic diversity isn't the same as topic balance.** The re-ranker moved exposure away from **sports (−1.7 points)** toward lifestyle, finance, travel, health and weather. The shift tracks how spread out each category's articles are in embedding space (correlation 0.58): sports stories sit close together, so MMR penalizes stacking them, while lifestyle and finance stories are varied enough to keep earning diversity credit.
+- **Freshness is flat.** An earlier run showed a freshness gain, but it came from a data gap: dev-only articles had no embeddings, so the re-ranker treated them as maximally novel. With every candidate embedded, the gain disappears.
 
-To make the diversity gain legible: against the validation scale from Phase 4
-(redundant list 0.756, popularity 0.861, varied 0.955), treatment closes roughly
-a fifth of the gap between control and a deliberately varied list.
+### How much diversity is worth it? (λ sweep)
 
-**Engagement: not shown to be safe, only not shown to be harmed.** The point
-estimate is well inside the 1% budget, but the interval spans ±4% of baseline
-nDCG. Demonstrating equivalence requires a TOST against a pre-specified margin
-and a paired design (rank each impression under both arms), which removes the
-between-user variance dominating this interval.
+Each setting is compared with λ = 0 on the same 6,000 impressions (paired).
 
-**Freshness gain is partly a cold-start effect.** The freshness proxy is
-first-appearance time, so articles absent from the training window score ~1.0.
-The lift reflects the re-ranker escaping the popularity loop as much as it
-reflects recency.
+| λ | Engagement change (95% CI) | Diversity gained | Diversity per unit of nDCG lost |
+|:--:|:--:|:--:|:--:|
+| 0.1 | −0.58% (−1.12%, −0.04%) | +0.0084 | 3.8 |
+| **0.2** | **−0.58% (−1.14%, −0.03%)** | **+0.0103** | **4.5** |
+| 0.3 | −0.88% (−1.46%, −0.30%) | +0.0130 | 3.8 |
+| 0.4 | −1.36% (−1.97%, −0.74%) | +0.0169 | 3.2 |
+| 0.5 | −1.88% (−2.55%, −1.21%) | +0.0223 | 3.1 |
+| 0.7 | −4.72% (−5.58%, −3.86%) | +0.0386 | 2.1 |
 
-**Repetition is not measurable at τ=0.9 within a single candidate list** — no
-candidate pair exceeds that threshold. Near-duplication in MIND is a corpus-level
-phenomenon (Phase 4), not a within-impression one.
+Diversity gets more expensive above λ = 0.2: each further step buys less diversity per unit of engagement.
 
 ### Decision
 
-**Do not ship λ=0.5 as specified.** It buys semantic diversity and long-tail
-exposure at no detectable engagement cost, but degrades category fairness and
-per-user topic concentration — the precise failure mode this project set out to
-prevent. Next iteration: add an explicit category-balance term to the re-ranking
-objective and re-evaluate against the same guardrail panel.
+**Do not ship λ = 0.5.** It improves diversity and the guardrails, but it costs about twice the engagement budget.
+
+**Test λ = 0.2 next.** It buys the most diversity per unit of engagement, with a point estimate of −0.6%. λ = 0.3 is the highest setting whose point estimate stays inside the budget (−0.9%). Neither interval is fully inside 1% yet, so the next step is a larger paired evaluation (an equivalence test against the 1% margin) or a live A/B test at λ = 0.2.
 
 ### Caveats
 
-- Offline/counterfactual: no observed live clicks.
-- Independent-groups design gives wide engagement CIs; a paired design is
-  cheap here and should replace it.
-- Fatigue is measured within a single day of dev impressions, so it captures
-  within-list topic concentration rather than repeated exposure over time.
-- Five metrics tested; diversity, freshness, and fatigue all survive a
-  Bonferroni-corrected threshold.
+- **Offline and counterfactual:** no live clicks. nDCG on logged clicks is a proxy for engagement.
+- **Short window:** the dev logs cover a single day, so topic fatigue is measured within that day's feeds rather than as repeated exposure over weeks.
+- **Multiple metrics:** five metrics were tested; diversity and fatigue both pass a Bonferroni-corrected threshold (0.01).
+- **Prototype check:** notebook 08's unpaired sweep on a separate random sample of 5,000 impressions agrees: about −1.0% at λ = 0.3 and −2.2% at λ = 0.5.
 
-## How to run
+## Validation Notes
 
-1. Download **MIND-small** from the [Microsoft News Dataset page](https://msnews.github.io/) and unzip it into `data/raw/` (e.g. `data/raw/MINDsmall_train/`).
-2. Create a PostgreSQL database named `mind`, run [`sql/schema.sql`](sql/schema.sql), and add a `.env` file in the project root with `PG_PASSWORD=your_postgres_password`.
-3. Install dependencies: `pip install -r requirements.txt` (Python 3.11+).
-4. Run the notebooks in order from the `notebooks/` folder. `01_understand_data` loads the data into Postgres; `06_embeddings` writes the article embeddings to `models/`, which later notebooks read.
+Problems found and fixed while checking the results, kept here because they changed the conclusions:
+
+- **Missing dev articles.** About 14,000 articles appear only in the dev set. They were missing from the article table and had no embeddings, which (a) undercounted the content-based baseline (16% → 23% lift once fixed) and (b) let the re-ranker favour them as "maximally novel" while the diversity metric skipped them. Notebook 01 now loads train + dev articles, and notebook 09 checks that every dev candidate has a category and an embedding.
+- **Paired engagement test.** The per-user comparison showed no significant engagement loss; the paired test showed a 2.5% loss. The decision is based on the paired result.
+
+## How to Run
+
+1. Download **MIND-small** (train and dev) from the [Microsoft News Dataset page](https://msnews.github.io/) and unzip into `data/raw/` (`data/raw/MINDsmall_train/`, `data/raw/MINDsmall_dev/`).
+2. Create a PostgreSQL database named `mind` and run [`sql/schema.sql`](sql/schema.sql). Copy `.env.example` to `.env` and set `PG_PASSWORD`.
+3. Install dependencies: `pip install -r requirements.txt` (Python 3.11+; sentence-transformers installs PyTorch).
+4. Run the notebooks in order from the `notebooks/` folder. `01_understand_data` loads the articles and impression logs into PostgreSQL; `06_embeddings` writes the article embeddings to `models/`, which later notebooks read.
 5. Optional dashboard: `streamlit run dashboards/app.py`.
 
 ## Data
